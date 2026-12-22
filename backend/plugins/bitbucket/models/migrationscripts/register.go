@@ -46,5 +46,6 @@ func All() []plugin.MigrationScript {
 		new(addPrReviewerTable),
 		new(addEnvNamePattern),
 		new(addBotNamePattern),
+		new(addPrFileTable),
 	}
 }
