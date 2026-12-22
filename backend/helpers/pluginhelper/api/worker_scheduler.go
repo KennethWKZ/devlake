@@ -55,6 +55,11 @@ type WorkerScheduler struct {
 	tickInterval time.Duration
 	// sharedPacer, when set, also paces this scheduler together with others
 	sharedPacer *sharedPacer
+	// failed closes on the first error, so tasks waiting out a rate limit stop waiting.
+	failed     chan struct{}
+	failedOnce sync.Once
+	// pauseUntil (unix nanoseconds) holds every task back while a server has asked us to wait.
+	pauseUntil atomic.Int64
 }
 
 //var callframeEnabled = os.Getenv("ASYNC_CF") == "true"
@@ -71,6 +76,7 @@ func NewWorkerScheduler(
 		logger:       logger,
 		tickInterval: tickInterval,
 		ticker:       time.NewTicker(tickInterval),
+		failed:       make(chan struct{}),
 	}
 	pool, err := ants.NewPool(numOfWorkers, ants.WithPanicHandler(func(i interface{}) {
 		s.checkError(i)
@@ -95,13 +101,23 @@ func (s *WorkerScheduler) SubmitBlocking(task func() errors.Error) {
 	}
 	s.waitGroup.Add(1)
 	s.checkError(s.pool.Submit(func() {
-		defer s.waitGroup.Done()
+		// record a panic before Done, so WaitAsync never returns before the task's error is known
+		defer func() {
+			if p := recover(); p != nil {
+				s.checkError(p)
+			}
+			s.waitGroup.Done()
+		}()
 
 		id := atomic.AddInt32(&s.counter, 1)
 		s.logger.Debug("schedulerJob >>> %d started", id)
 		defer s.logger.Debug("schedulerJob <<< %d ended", id)
 
 		if s.HasError() {
+			return
+		}
+
+		if !s.waitForPause() {
 			return
 		}
 
@@ -137,6 +153,38 @@ func (s *WorkerScheduler) appendError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.workerErrors = append(s.workerErrors, err)
+	s.failedOnce.Do(func() { close(s.failed) })
+}
+
+// PauseFor holds every task back for d (a server's Retry-After), keeping the later end when pauses overlap.
+func (s *WorkerScheduler) PauseFor(d time.Duration) {
+	until := time.Now().Add(d).UnixNano()
+	for {
+		cur := s.pauseUntil.Load()
+		if cur >= until || s.pauseUntil.CompareAndSwap(cur, until) {
+			return
+		}
+	}
+}
+
+// waitForPause sleeps until any pause has passed; false when the pipeline was cancelled or a task failed meanwhile.
+func (s *WorkerScheduler) waitForPause() bool {
+	for {
+		d := time.Until(time.Unix(0, s.pauseUntil.Load()))
+		if d <= 0 {
+			return true
+		}
+		timer := time.NewTimer(d)
+		select {
+		case <-s.ctx.Done():
+			timer.Stop()
+			panic(s.ctx.Err())
+		case <-s.failed:
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
 }
 
 func (s *WorkerScheduler) checkError(err interface{}) {
@@ -153,6 +201,8 @@ func (s *WorkerScheduler) checkError(err interface{}) {
 
 // HasError return if any error occurred
 func (s *WorkerScheduler) HasError() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return len(s.workerErrors) > 0
 }
 
