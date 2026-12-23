@@ -46,11 +46,13 @@ func lockDatabase() {
 	// 2. obtain the lock: using a never released transaction
 	// This prevents multiple devlake instances from sharing the same database by locking the migration history table
 	// However, it would not work if any older devlake instances were already using the database.
-	lockingTx = db.Begin()
 	c := make(chan bool, 1)
 	go func() {
-		errors.Must(lockingTx.DropTables(models.LockingStub{}.TableName()))
-		errors.Must(lockingTx.AutoMigrate(&models.LockingStub{}))
+		// Recreate the stub outside the never-released transaction. DDL inside it gives that transaction an id, and on
+		// PostgreSQL an open transaction with an id stops VACUUM from removing any row deleted while DevLake runs.
+		errors.Must(db.DropTables(models.LockingStub{}.TableName()))
+		errors.Must(db.AutoMigrate(&models.LockingStub{}))
+		lockingTx = db.Begin()
 		errors.Must(lockingTx.LockTables(dal.LockTables{{Table: "_devlake_locking_stub", Exclusive: true}}))
 		lockingHistory.Succeeded = true
 		errors.Must(db.Update(lockingHistory))
