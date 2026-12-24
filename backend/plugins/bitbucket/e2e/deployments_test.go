@@ -53,6 +53,7 @@ func TestDeloymentsDataFlow(t *testing.T) {
 		e2ehelper.ColumnWithRawData(
 			"connection_id",
 			"bitbucket_id",
+			"repo_id",
 			"pipeline_id",
 			"step_id",
 			"type",
@@ -61,6 +62,7 @@ func TestDeloymentsDataFlow(t *testing.T) {
 			"environment_type",
 			"web_url",
 			"status",
+			"result",
 			"state_url",
 			"commit_sha",
 			"commit_url",

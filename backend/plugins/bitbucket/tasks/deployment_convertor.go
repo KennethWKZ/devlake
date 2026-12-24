@@ -48,7 +48,7 @@ type bitbucketDeploymentWithRefName struct {
 // ConvertDeployments should be split into two task theoretically
 // But in BitBucket, all deployments have commits, and we use "LEFT JOIN" to get "ref_name" only, so there is no need to change it.
 func ConvertDeployments(taskCtx plugin.SubTaskContext) errors.Error {
-	rawDataSubTaskArgs, data := CreateRawDataSubTaskArgs(taskCtx, RAW_PIPELINE_TABLE)
+	rawDataSubTaskArgs, data := CreateRawDataSubTaskArgs(taskCtx, RAW_DEPLOYMENT_TABLE)
 	db := taskCtx.GetDal()
 
 	repo := &models.BitbucketRepo{}
@@ -62,7 +62,7 @@ func ConvertDeployments(taskCtx plugin.SubTaskContext) errors.Error {
 		dal.Select("d.*, p.ref_name"),
 		dal.From("_tool_bitbucket_deployments d"),
 		dal.Join("LEFT JOIN _tool_bitbucket_pipelines p ON (p.connection_id = d.connection_id AND p.bitbucket_id = d.pipeline_id)"),
-		dal.Where("d.connection_id = ? AND p.repo_id = ? ", data.Options.ConnectionId, data.Options.FullName),
+		dal.Where("d.connection_id = ? AND d.repo_id = ?", data.Options.ConnectionId, data.Options.FullName),
 	)
 	if err != nil {
 		return err
@@ -87,6 +87,11 @@ func ConvertDeployments(taskCtx plugin.SubTaskContext) errors.Error {
 			if bitbucketDeployment.CreatedOn != nil {
 				createdAt = *bitbucketDeployment.CreatedOn
 			}
+			// COMPLETED only says the deployment ended; Result says how
+			outcome := bitbucketDeployment.Result
+			if outcome == "" && bitbucketDeployment.Status != models.COMPLETED {
+				outcome = bitbucketDeployment.Status
+			}
 			domainDeployCommit := &devops.CicdDeploymentCommit{
 				DomainEntity: domainlayer.DomainEntity{
 					Id: idGen.Generate(data.Options.ConnectionId, bitbucketDeployment.BitbucketId),
@@ -94,10 +99,11 @@ func ConvertDeployments(taskCtx plugin.SubTaskContext) errors.Error {
 				CicdScopeId: repoId,
 				Name:        bitbucketDeployment.Name,
 				Result: devops.GetResult(&devops.ResultRule{
-					Success: []string{models.COMPLETED, models.SUCCESSFUL},
-					Failure: []string{models.FAILED, models.STOPPED, models.CANCELLED},
+					Success: []string{models.SUCCESSFUL},
+					Failure: []string{models.FAILED, models.ERROR, models.STOPPED, models.CANCELLED},
 					Default: devops.RESULT_DEFAULT,
-				}, bitbucketDeployment.Status),
+				}, outcome),
+				OriginalResult: bitbucketDeployment.Result,
 				Status: devops.GetStatus(&devops.StatusRule{
 					Done:       []string{models.COMPLETED, models.SUCCESSFUL, models.FAILED, models.STOPPED, models.CANCELLED},
 					InProgress: []string{models.IN_PROGRESS},

@@ -19,8 +19,6 @@ package tasks
 
 import (
 	"encoding/json"
-	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/apache/devlake/core/errors"
@@ -29,10 +27,6 @@ import (
 )
 
 const RAW_PIPELINE_TABLE = "bitbucket_api_pipelines"
-
-// PipelineLookback is how far before the last collection an incremental run still re-reads pipelines, so a
-// pipeline that was paused at a manual step (for example a production deploy) and finished later is updated.
-const PipelineLookback = 30 * 24 * time.Hour
 
 const pipelineFields = `values.uuid,values.type,values.state.name,values.state.result.name,values.state.result.type,values.state.stage.name,values.state.stage.type,` +
 	`values.target.ref_name,values.target.commit.hash,` +
@@ -62,13 +56,8 @@ func CollectApiPipelines(taskCtx plugin.SubTaskContext) errors.Error {
 		ResponseParser: GetRawMessageFromResponse,
 		GetTotalPages:  GetTotalPagesFromResponse,
 	}
-	// Bitbucket's pipelines endpoint ignores the `q` filter (updated_on>=...) but honours `sort`, so read
-	// newest first and stop at the first page that reaches pipelines created before the cutoff.
 	if since := collectorWithState.GetSince(); since != nil {
-		args.Query = pipelinesNewestFirstQuery
-		args.GetTotalPages = nil
-		args.Concurrency = 1 // the default asks for 10 pages at once, although most repositories need one
-		args.ResponseParser = pipelinesCreatedSince(since.Add(-PipelineLookback))
+		readNewestFirst(&args, pipelineFields, "-created_on", *since, pipelineCreatedOn)
 	}
 
 	err = collectorWithState.InitCollector(args)
@@ -79,40 +68,12 @@ func CollectApiPipelines(taskCtx plugin.SubTaskContext) errors.Error {
 	return collectorWithState.Execute()
 }
 
-func pipelinesNewestFirstQuery(reqData *helper.RequestData) (url.Values, errors.Error) {
-	query, err := GetQuery(reqData)
-	if err != nil {
-		return nil, err
+func pipelineCreatedOn(record json.RawMessage) (*time.Time, errors.Error) {
+	var pipeline struct {
+		CreatedOn *time.Time `json:"created_on"`
 	}
-	query.Set("fields", pipelineFields)
-	query.Set("sort", "-created_on")
-	return query, nil
-}
-
-// pipelinesCreatedSince keeps the pipelines created at or after cutoff. With newest-first pages, a page that
-// returns fewer than the page size ends the collection.
-func pipelinesCreatedSince(cutoff time.Time) func(res *http.Response) ([]json.RawMessage, errors.Error) {
-	return func(res *http.Response) ([]json.RawMessage, errors.Error) {
-		values, err := GetRawMessageFromResponse(res)
-		if err != nil {
-			return nil, err
-		}
-		return filterPipelinesCreatedSince(values, cutoff)
+	if err := json.Unmarshal(record, &pipeline); err != nil {
+		return nil, errors.Default.Wrap(err, "read pipeline created_on")
 	}
-}
-
-func filterPipelinesCreatedSince(values []json.RawMessage, cutoff time.Time) ([]json.RawMessage, errors.Error) {
-	kept := make([]json.RawMessage, 0, len(values))
-	for _, v := range values {
-		var p struct {
-			CreatedOn *time.Time `json:"created_on"`
-		}
-		if err := json.Unmarshal(v, &p); err != nil {
-			return nil, errors.Default.Wrap(err, "read pipeline created_on")
-		}
-		if p.CreatedOn == nil || !p.CreatedOn.Before(cutoff) {
-			kept = append(kept, v)
-		}
-	}
-	return kept, nil
+	return pipeline.CreatedOn, nil
 }

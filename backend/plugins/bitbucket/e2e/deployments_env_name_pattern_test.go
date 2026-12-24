@@ -32,7 +32,7 @@ import (
 // Bitbucket environment names are free text, so teams with one environment
 // per region (Production-MY, Production-AU, ...) need envNamePattern to have
 // those deployments counted as PRODUCTION. The fixture has 14 Production,
-// 4 Staging and 9 Test deployments; matching Staging as well must promote
+// 4 Staging and 6 Test deployments; matching Staging as well must promote
 // those 4 and leave Test as TESTING, with the original names kept.
 func TestDeploymentsEnvNamePattern(t *testing.T) {
 	var bitbucket impl.Bitbucket
@@ -76,8 +76,8 @@ func TestDeploymentsEnvNamePattern(t *testing.T) {
 	if got := count("environment = ? AND original_environment = ?", devops.PRODUCTION, "STAGING"); got != 4 {
 		t.Errorf("promoted Staging rows keeping original_environment STAGING: got %d, want 4", got)
 	}
-	if got := count("environment = ?", devops.TESTING); got != 9 {
-		t.Errorf("TESTING deployment commits: got %d, want 9", got)
+	if got := count("environment = ?", devops.TESTING); got != 6 {
+		t.Errorf("TESTING deployment commits: got %d, want 6", got)
 	}
 	n, err := dataflowTester.Dal.Count(dal.From(&devops.CICDDeployment{}), dal.Where("environment = ?", devops.PRODUCTION))
 	if err != nil {
