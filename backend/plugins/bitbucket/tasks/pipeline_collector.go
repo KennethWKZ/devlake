@@ -62,13 +62,12 @@ func CollectApiPipelines(taskCtx plugin.SubTaskContext) errors.Error {
 		ResponseParser: GetRawMessageFromResponse,
 		GetTotalPages:  GetTotalPagesFromResponse,
 	}
-	// Bitbucket's pipelines endpoint ignores the `q` filter (updated_on>=...), so an incremental run used to
-	// fetch every pipeline of the repository again and append it to the raw table (one more copy of each
-	// pipeline per run). Incremental runs now read newest first and stop at the first page that reaches
-	// pipelines created before the last collection minus PipelineLookback.
+	// Bitbucket's pipelines endpoint ignores the `q` filter (updated_on>=...) but honours `sort`, so read
+	// newest first and stop at the first page that reaches pipelines created before the cutoff.
 	if since := collectorWithState.GetSince(); since != nil {
 		args.Query = pipelinesNewestFirstQuery
 		args.GetTotalPages = nil
+		args.Concurrency = 1 // the default asks for 10 pages at once, although most repositories need one
 		args.ResponseParser = pipelinesCreatedSince(since.Add(-PipelineLookback))
 	}
 
