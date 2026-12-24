@@ -31,10 +31,8 @@ type BitbucketScopeConfig struct {
 	// per-region environments such as Production-MY. Empty keeps the
 	// environment name as Bitbucket reports it.
 	EnvNamePattern string `mapstructure:"envNamePattern,omitempty" json:"envNamePattern" gorm:"type:varchar(255)"`
-	// BotNamePattern marks a Bitbucket account as a bot when its display
-	// name or user name matches, e.g. `(?i)^dev bot$` for a review bot that
-	// posts through an ordinary user. DORA then ignores its PR comments when
-	// it looks for the first review. Empty marks no account as a bot.
+	// BotNamePattern marks an account as a bot when its display name or user name matches, for review bots that post
+	// through an ordinary user. It applies to every account of the connection.
 	BotNamePattern string            `mapstructure:"botNamePattern,omitempty" json:"botNamePattern" gorm:"type:varchar(255)"`
 	Refdiff        datatypes.JSONMap `mapstructure:"refdiff,omitempty" json:"refdiff" swaggertype:"object" format:"json"`
 
