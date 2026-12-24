@@ -18,7 +18,6 @@ limitations under the License.
 package tasks
 
 import (
-	"encoding/json"
 	"time"
 
 	"github.com/apache/devlake/core/errors"
@@ -63,12 +62,12 @@ type bitbucketApiDeploymentsResponse struct {
 	} `json:"release"`
 	State struct {
 		//Type   string `json:"type"`
-		Name string `json:"name"`
-		URL  string `json:"url"`
-		//Status struct {
-		//	Type string `json:"type"`
-		//	Name string `json:"name"`
-		//} `json:"status"`
+		Name   string `json:"name"`
+		URL    string `json:"url"`
+		Status struct {
+			//Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"status"`
 		StartedOn   *time.Time `json:"started_on"`
 		CompletedOn *time.Time `json:"completed_on"`
 	} `json:"state"`
@@ -85,20 +84,27 @@ var ExtractApiDeploymentsMeta = plugin.SubTaskMeta{
 }
 
 func ExtractApiDeployments(taskCtx plugin.SubTaskContext) errors.Error {
-	rawDataSubTaskArgs, data := CreateRawDataSubTaskArgs(taskCtx, RAW_DEPLOYMENT_TABLE)
+	_, data := CreateRawDataSubTaskArgs(taskCtx, RAW_DEPLOYMENT_TABLE)
 
-	extractor, err := api.NewApiExtractor(api.ApiExtractorArgs{
-		RawDataSubTaskArgs: *rawDataSubTaskArgs,
-		Extract: func(row *api.RawData) ([]interface{}, errors.Error) {
-			bitbucketApiDeployments := &bitbucketApiDeploymentsResponse{}
-			err := errors.Convert(json.Unmarshal(row.Data, bitbucketApiDeployments))
-			if err != nil {
-				return nil, err
+	extractor, err := api.NewStatefulApiExtractor(&api.StatefulApiExtractorArgs[bitbucketApiDeploymentsResponse]{
+		SubtaskCommonArgs: &api.SubtaskCommonArgs{
+			SubTaskContext: taskCtx,
+			Table:          RAW_DEPLOYMENT_TABLE,
+			Params: BitbucketApiParams{
+				ConnectionId: data.Options.ConnectionId,
+				FullName:     data.Options.FullName,
+			},
+		},
+		Extract: func(bitbucketApiDeployments *bitbucketApiDeploymentsResponse, row *api.RawData) ([]any, errors.Error) {
+			// a release waiting at a manual step is not a deployment until someone starts it
+			if bitbucketApiDeployments.State.StartedOn == nil {
+				return nil, nil
 			}
 
 			bitbucketDeployment := &models.BitbucketDeployment{
 				ConnectionId:    data.Options.ConnectionId,
 				BitbucketId:     bitbucketApiDeployments.UUID,
+				RepoId:          data.Options.FullName,
 				PipelineId:      bitbucketApiDeployments.Release.Pipeline.UUID,
 				StepId:          bitbucketApiDeployments.Step.UUID,
 				Type:            bitbucketApiDeployments.Type,
@@ -110,6 +116,7 @@ func ExtractApiDeployments(taskCtx plugin.SubTaskContext) errors.Error {
 				CommitSha:       bitbucketApiDeployments.Release.Commit.Hash,
 				CommitUrl:       bitbucketApiDeployments.Release.Commit.Links.HTML.Href,
 				Status:          bitbucketApiDeployments.State.Name,
+				Result:          bitbucketApiDeployments.State.Status.Name,
 				StateUrl:        bitbucketApiDeployments.State.URL,
 				CreatedOn:       bitbucketApiDeployments.Release.CreatedOn,
 				StartedOn:       bitbucketApiDeployments.State.StartedOn,
@@ -117,10 +124,7 @@ func ExtractApiDeployments(taskCtx plugin.SubTaskContext) errors.Error {
 				LastUpdateTime:  bitbucketApiDeployments.LastUpdateTime,
 			}
 
-			results := make([]interface{}, 0, 2)
-			results = append(results, bitbucketDeployment)
-
-			return results, nil
+			return []any{bitbucketDeployment}, nil
 		},
 	})
 

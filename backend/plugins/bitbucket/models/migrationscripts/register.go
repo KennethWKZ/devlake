@@ -47,5 +47,6 @@ func All() []plugin.MigrationScript {
 		new(addEnvNamePattern),
 		new(addBotNamePattern),
 		new(addPrFileTable),
+		new(addRepoAndResultToDeployments),
 	}
 }
