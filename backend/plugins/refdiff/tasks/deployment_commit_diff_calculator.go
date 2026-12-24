@@ -24,6 +24,7 @@ import (
 	"github.com/apache/devlake/core/dal"
 	"github.com/apache/devlake/core/errors"
 	"github.com/apache/devlake/core/models/domainlayer/code"
+	"github.com/apache/devlake/core/models/domainlayer/devops"
 	"github.com/apache/devlake/core/plugin"
 	"github.com/apache/devlake/helpers/pluginhelper/api"
 	"github.com/apache/devlake/plugins/refdiff/models"
@@ -50,7 +51,7 @@ func CalculateDeploymentCommitsDiff(taskCtx plugin.SubTaskContext) errors.Error 
 
 	// step 1. select all deployment commits that need to be calculated.
 	// A deployment can be collected before its commits are cloned. Calculating then would
-	// store a wrong diff and mark it finished, so such pairs wait for a later run.
+	// store a wrong diff and mark it finished, so such deployments wait for a later run.
 	collected := func(commitSha string) string {
 		return `EXISTS (
 			SELECT 1
@@ -62,7 +63,8 @@ func CalculateDeploymentCommitsDiff(taskCtx plugin.SubTaskContext) errors.Error 
 	pairs := make([]*deploymentCommitPair, 0)
 	err := db.All(
 		&pairs,
-		dal.Select("dc.id, dc.commit_sha, p.commit_sha as prev_commit_sha"),
+		dal.Select("dc.id, dc.commit_sha, p.commit_sha as prev_commit_sha, dc.prev_success_deployment_commit_id as prev_id, "+
+			"CASE WHEN "+collected("p.commit_sha")+" THEN 1 ELSE 0 END as prev_collected"),
 		dal.From("cicd_deployment_commits dc"),
 		dal.Join("LEFT JOIN project_mapping pm ON (pm.table = 'cicd_scopes' AND pm.row_id = dc.cicd_scope_id)"),
 		dal.Join("LEFT JOIN cicd_deployment_commits p ON (dc.prev_success_deployment_commit_id = p.id)"),
@@ -77,7 +79,6 @@ func CalculateDeploymentCommitsDiff(taskCtx plugin.SubTaskContext) errors.Error 
 				WHERE fcd.new_commit_sha = dc.commit_sha AND fcd.old_commit_sha = COALESCE(p.commit_sha, '')
 			)
 			AND `+collected("dc.commit_sha")+`
-			AND (COALESCE(p.commit_sha, '') = '' OR `+collected("p.commit_sha")+`)
 			`,
 			data.Options.ProjectName,
 		),
@@ -102,6 +103,11 @@ func CalculateDeploymentCommitsDiff(taskCtx plugin.SubTaskContext) errors.Error 
 		return err
 	}
 
+	bases, err := loadCollectedBases(db, data.Options.ProjectName, pairs)
+	if err != nil {
+		return err
+	}
+
 	// step 3. iterate all pairs and calculate diff
 	taskCtx.SetProgress(0, pairsCount)
 	for _, pair := range pairs {
@@ -113,7 +119,20 @@ func CalculateDeploymentCommitsDiff(taskCtx plugin.SubTaskContext) errors.Error 
 		// A deployment without a previous successful one has no range to diff: its difference would be the whole
 		// history of the repository. Change lead time skips these deployments, so only mark them finished.
 		if pair.PrevCommitSha != "" {
-			lostSha, oldCount, newCount := graph.CalculateLostSha(pair.PrevCommitSha, pair.CommitSha)
+			baseSha := pair.PrevCommitSha
+			if pair.PrevCollected == 0 {
+				baseSha = bases[pair.Id]
+			}
+			if baseSha == "" {
+				taskCtx.IncProgress(1)
+				continue
+			}
+			// a run that did not have the previous commit stored a diff with another base
+			err = db.Delete(&code.CommitsDiff{}, dal.Where("new_commit_sha = ? AND old_commit_sha = ?", pair.CommitSha, pair.PrevCommitSha))
+			if err != nil {
+				return err
+			}
+			lostSha, oldCount, newCount := graph.CalculateLostSha(baseSha, pair.CommitSha)
 			for i, sha := range lostSha {
 				commitsDiff := &code.CommitsDiff{
 					NewCommitSha: pair.CommitSha,
@@ -138,6 +157,11 @@ func CalculateDeploymentCommitsDiff(taskCtx plugin.SubTaskContext) errors.Error 
 				oldCount,
 			)
 		}
+		if pair.PrevCommitSha != "" && pair.PrevCollected == 0 {
+			// the previous commit may still come, so calculate this pair again in the next run
+			taskCtx.IncProgress(1)
+			continue
+		}
 		// mark commits_diff were calculated, no need to do it again in the future
 		finishedCommitsDiff := &models.FinishedCommitsDiff{
 			NewCommitSha: pair.CommitSha,
@@ -156,6 +180,49 @@ type deploymentCommitPair struct {
 	Id            string
 	CommitSha     string
 	PrevCommitSha string
+	PrevId        string
+	PrevCollected int
+}
+
+// loadCollectedBases finds, for every pair whose previous commit is not collected, the nearest earlier successful
+// deployment whose commit is. The previous commit may never come: after a force push nothing leads to it any more.
+func loadCollectedBases(db dal.Dal, projectName string, pairs []*deploymentCommitPair) (map[string]string, errors.Error) {
+	bases := make(map[string]string)
+	incomplete := false
+	for _, pair := range pairs {
+		incomplete = incomplete || (pair.PrevCommitSha != "" && pair.PrevCollected == 0)
+	}
+	if !incomplete {
+		return bases, nil
+	}
+	var deployments []*deploymentCommitPair
+	err := db.All(
+		&deployments,
+		dal.Select("dc.id, dc.commit_sha, dc.prev_success_deployment_commit_id as prev_id, "+
+			"CASE WHEN EXISTS (SELECT 1 FROM repo_commits rc WHERE rc.commit_sha = dc.commit_sha) THEN 1 ELSE 0 END as prev_collected"),
+		dal.From("cicd_deployment_commits dc"),
+		dal.Join("JOIN project_mapping pm ON (pm.table = 'cicd_scopes' AND pm.row_id = dc.cicd_scope_id)"),
+		dal.Where("pm.project_name = ? AND dc.result = ?", projectName, devops.RESULT_SUCCESS),
+	)
+	if err != nil {
+		return nil, err
+	}
+	byId := make(map[string]*deploymentCommitPair, len(deployments))
+	for _, deployment := range deployments {
+		byId[deployment.Id] = deployment
+	}
+	for _, pair := range pairs {
+		if pair.PrevCommitSha == "" || pair.PrevCollected == 1 {
+			continue
+		}
+		for previous := byId[pair.PrevId]; previous != nil; previous = byId[previous.PrevId] {
+			if previous.PrevCollected == 1 {
+				bases[pair.Id] = previous.CommitSha
+				break
+			}
+		}
+	}
+	return bases, nil
 }
 
 func loadCommitGraph(ctx context.Context, db dal.Dal, data *RefdiffTaskData) (*utils.CommitNodeGraph, errors.Error) {
