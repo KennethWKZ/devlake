@@ -209,3 +209,101 @@ func TestWaitAsyncAlwaysSeesTaskError(t *testing.T) {
 		s.Release()
 	}
 }
+
+// limitedServer refuses the first request to /limited with the given Retry-After and records when each path is hit.
+func limitedServer(t *testing.T, retryAfter string) (string, func(path string) []time.Time) {
+	var mu sync.Mutex
+	hits := map[string][]time.Time{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits[r.URL.Path] = append(hits[r.URL.Path], time.Now())
+		refuse := r.URL.Path == "/limited" && len(hits["/limited"]) == 1
+		mu.Unlock()
+		if refuse {
+			w.Header().Set("Retry-After", retryAfter)
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, func(path string) []time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]time.Time(nil), hits[path]...)
+	}
+}
+
+// A rate limit counts for the whole connection, so it holds back the connection's other tasks too.
+func TestDoAsyncRateLimitPausesOtherTasksOfConnection(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		shared bool
+	}{{"shared rate limit", true}, {"API_RATE_LIMIT_SHARED off", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			url, hits := limitedServer(t, "2")
+			limited := newTestAsyncClient(t, context.Background(), url)
+			other := newTestAsyncClient(t, context.Background(), url)
+			defer limited.Release()
+			defer other.Release()
+			if c.shared {
+				pacer := &sharedPacer{interval: 100 * time.Millisecond}
+				limited.sharedPacer, other.sharedPacer = pacer, pacer
+			}
+			ignore := func(*http.Response) errors.Error { return nil }
+
+			limited.DoGetAsync("limited", nil, nil, ignore)
+			require.Eventually(t, func() bool { return len(hits("/limited")) == 1 }, time.Second, time.Millisecond)
+			for i := 0; i < 4; i++ {
+				other.DoGetAsync("other", nil, nil, ignore)
+			}
+			require.Nil(t, other.WaitAsync())
+			require.Nil(t, limited.WaitAsync())
+
+			require.Len(t, hits("/limited"), 2)
+			require.Len(t, hits("/other"), 4)
+			waited := hits("/other")[0].Sub(hits("/limited")[0])
+			if c.shared {
+				assert.GreaterOrEqual(t, waited, 2*time.Second, "the other task waits for the Retry-After")
+			} else {
+				assert.Less(t, waited, time.Second, "tasks that share no limit do not wait for each other")
+			}
+		})
+	}
+}
+
+// A task held back by another task's rate limit still ends at once when it fails or is cancelled.
+func TestSharedRateLimitPauseStopsWithTheTask(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		stop func(client *ApiAsyncClient, cancel context.CancelFunc)
+		want string
+	}{
+		{"failure", func(client *ApiAsyncClient, _ context.CancelFunc) {
+			client.checkError(errors.Default.New("handler failed"))
+		}, "handler failed"},
+		{"cancel", func(_ *ApiAsyncClient, cancel context.CancelFunc) { cancel() }, "task canceled"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			url, hits := limitedServer(t, "0")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			paused := newTestAsyncClient(t, context.Background(), url)
+			waiting := newTestAsyncClient(t, ctx, url)
+			defer paused.Release()
+			defer waiting.Release()
+			pacer := &sharedPacer{interval: time.Millisecond}
+			paused.sharedPacer, waiting.sharedPacer = pacer, pacer
+
+			paused.PauseFor(30 * time.Second)
+			waiting.DoGetAsync("other", nil, nil, func(*http.Response) errors.Error { return nil })
+			time.AfterFunc(200*time.Millisecond, func() { c.stop(waiting, cancel) })
+			started := time.Now()
+			err := waiting.WaitAsync()
+
+			assert.ErrorContains(t, err, c.want)
+			assert.Less(t, time.Since(started), 5*time.Second)
+			assert.Empty(t, hits("/other"))
+		})
+	}
+}

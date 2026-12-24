@@ -55,9 +55,9 @@ type WorkerScheduler struct {
 	tickInterval time.Duration
 	// sharedPacer, when set, also paces this scheduler together with others
 	sharedPacer *sharedPacer
-	// failed closes on the first error, so tasks waiting out a rate limit stop waiting.
-	failed     chan struct{}
-	failedOnce sync.Once
+	// waitCtx ends with ctx or on the first error, so tasks waiting out a rate limit stop waiting.
+	waitCtx  context.Context
+	stopWait context.CancelFunc
 	// pauseUntil (unix nanoseconds) holds every task back while a server has asked us to wait.
 	pauseUntil atomic.Int64
 }
@@ -71,17 +71,20 @@ func NewWorkerScheduler(
 	tickInterval time.Duration,
 	logger log.Logger,
 ) (*WorkerScheduler, errors.Error) {
+	waitCtx, stopWait := context.WithCancel(ctx)
 	s := &WorkerScheduler{
 		ctx:          ctx,
 		logger:       logger,
 		tickInterval: tickInterval,
 		ticker:       time.NewTicker(tickInterval),
-		failed:       make(chan struct{}),
+		waitCtx:      waitCtx,
+		stopWait:     stopWait,
 	}
 	pool, err := ants.NewPool(numOfWorkers, ants.WithPanicHandler(func(i interface{}) {
 		s.checkError(i)
 	}))
 	if err != nil {
+		stopWait()
 		return nil, errors.Convert(err)
 	}
 	s.pool = pool
@@ -127,8 +130,11 @@ func (s *WorkerScheduler) SubmitBlocking(task func() errors.Error) {
 			panic(s.ctx.Err())
 		case <-s.ticker.C:
 			if s.sharedPacer != nil {
-				if err := s.sharedPacer.Wait(s.ctx); err != nil {
-					panic(err)
+				if err := s.sharedPacer.Wait(s.waitCtx); err != nil {
+					if s.ctx.Err() != nil {
+						panic(s.ctx.Err())
+					}
+					return
 				}
 			}
 			err := task()
@@ -153,12 +159,17 @@ func (s *WorkerScheduler) appendError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.workerErrors = append(s.workerErrors, err)
-	s.failedOnce.Do(func() { close(s.failed) })
+	s.stopWait()
 }
 
 // PauseFor holds every task back for d (a server's Retry-After), keeping the later end when pauses overlap.
+// With a shared pacer it also holds back the other schedulers of the same connection.
 func (s *WorkerScheduler) PauseFor(d time.Duration) {
-	until := time.Now().Add(d).UnixNano()
+	end := time.Now().Add(d)
+	if s.sharedPacer != nil {
+		s.sharedPacer.pauseUntil(end)
+	}
+	until := end.UnixNano()
 	for {
 		cur := s.pauseUntil.Load()
 		if cur >= until || s.pauseUntil.CompareAndSwap(cur, until) {
@@ -176,11 +187,11 @@ func (s *WorkerScheduler) waitForPause() bool {
 		}
 		timer := time.NewTimer(d)
 		select {
-		case <-s.ctx.Done():
+		case <-s.waitCtx.Done():
 			timer.Stop()
-			panic(s.ctx.Err())
-		case <-s.failed:
-			timer.Stop()
+			if s.ctx.Err() != nil {
+				panic(s.ctx.Err())
+			}
 			return false
 		case <-timer.C:
 		}
@@ -250,6 +261,7 @@ func (s *WorkerScheduler) GetTickInterval() time.Duration {
 // Release resources
 func (s *WorkerScheduler) Release() {
 	s.waitGroup.Wait()
+	s.stopWait()
 	s.pool.Release()
 	if s.ticker != nil {
 		s.ticker.Stop()
