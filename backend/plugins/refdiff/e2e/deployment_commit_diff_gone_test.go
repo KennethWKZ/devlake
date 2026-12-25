@@ -59,17 +59,21 @@ func TestDeploymentCommitDiffPreviousCommitGone(t *testing.T) {
 			TaskDatesInfo: devops.TaskDatesInfo{CreatedDate: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
 		}
 	}
-	// old <- base <- gone <- new
+	// base <- kept <- gone was deployed first, then a force push replaced gone: base <- kept <- new
+	// "elsewhere" was also deployed from here, but only a repo of another project has it
 	create(
 		&crossdomain.ProjectMapping{ProjectName: "project1", Table: "cicd_scopes", RowId: "cicd"},
 		&crossdomain.ProjectMapping{ProjectName: "project1", Table: "repos", RowId: "repo"},
-		deployment("1", "", "base"), deployment("2", "1", "gone"), deployment("3", "2", "new"),
+		&crossdomain.ProjectMapping{ProjectName: "project2", Table: "repos", RowId: "repo2"},
+		deployment("1", "", "base"), deployment("2", "1", "elsewhere"), deployment("3", "2", "gone"), deployment("4", "3", "new"),
 		&code.RepoCommit{RepoId: "repo", CommitSha: "old"},
 		&code.RepoCommit{RepoId: "repo", CommitSha: "base"},
+		&code.RepoCommit{RepoId: "repo", CommitSha: "kept"},
 		&code.RepoCommit{RepoId: "repo", CommitSha: "new"},
+		&code.RepoCommit{RepoId: "repo2", CommitSha: "elsewhere"},
 		&code.CommitParent{CommitSha: "base", ParentCommitSha: "old"},
-		&code.CommitParent{CommitSha: "new", ParentCommitSha: "gone"},
-		&code.CommitParent{CommitSha: "new", ParentCommitSha: "base"},
+		&code.CommitParent{CommitSha: "kept", ParentCommitSha: "base"},
+		&code.CommitParent{CommitSha: "new", ParentCommitSha: "kept"},
 	)
 	diff := func(newSha, oldSha string) []string {
 		t.Helper()
@@ -88,10 +92,10 @@ func TestDeploymentCommitDiffPreviousCommitGone(t *testing.T) {
 		return count
 	}
 
-	assert.Equal(t, []string{"gone", "new"}, diff("new", "gone"), "compared with the deployment before the missing one")
+	assert.Equal(t, []string{"kept", "new"}, diff("new", "gone"), "compared with the nearest deployment whose commit is there")
 	assert.Zero(t, finished("new"), "and calculated again, the commit may still come")
 
-	create(&code.RepoCommit{RepoId: "repo", CommitSha: "gone"}, &code.CommitParent{CommitSha: "gone", ParentCommitSha: "base"})
+	create(&code.RepoCommit{RepoId: "repo", CommitSha: "gone"}, &code.CommitParent{CommitSha: "gone", ParentCommitSha: "kept"})
 	assert.Equal(t, []string{"new"}, diff("new", "gone"), "once it is there the diff is exact")
 	assert.EqualValues(t, 1, finished("new"))
 }

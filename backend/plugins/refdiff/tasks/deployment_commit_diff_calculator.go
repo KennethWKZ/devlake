@@ -52,14 +52,6 @@ func CalculateDeploymentCommitsDiff(taskCtx plugin.SubTaskContext) errors.Error 
 	// step 1. select all deployment commits that need to be calculated.
 	// A deployment can be collected before its commits are cloned. Calculating then would
 	// store a wrong diff and mark it finished, so such deployments wait for a later run.
-	collected := func(commitSha string) string {
-		return `EXISTS (
-			SELECT 1
-			FROM repo_commits rc
-			JOIN project_mapping rpm ON (rpm.table = 'repos' AND rpm.row_id = rc.repo_id)
-			WHERE rpm.project_name = pm.project_name AND rc.commit_sha = ` + commitSha + `
-		)`
-	}
 	pairs := make([]*deploymentCommitPair, 0)
 	err := db.All(
 		&pairs,
@@ -176,6 +168,16 @@ func CalculateDeploymentCommitsDiff(taskCtx plugin.SubTaskContext) errors.Error 
 	return nil
 }
 
+// collected returns the SQL condition that the commit was cloned from a repo of the project of pm.
+func collected(commitSha string) string {
+	return `EXISTS (
+		SELECT 1
+		FROM repo_commits rc
+		JOIN project_mapping rpm ON (rpm.table = 'repos' AND rpm.row_id = rc.repo_id)
+		WHERE rpm.project_name = pm.project_name AND rc.commit_sha = ` + commitSha + `
+	)`
+}
+
 type deploymentCommitPair struct {
 	Id            string
 	CommitSha     string
@@ -195,11 +197,17 @@ func loadCollectedBases(db dal.Dal, projectName string, pairs []*deploymentCommi
 	if !incomplete {
 		return bases, nil
 	}
-	var deployments []*deploymentCommitPair
+	type deployment struct {
+		Id        string
+		CommitSha string
+		PrevId    string
+		Collected int
+	}
+	var deployments []*deployment
 	err := db.All(
 		&deployments,
 		dal.Select("dc.id, dc.commit_sha, dc.prev_success_deployment_commit_id as prev_id, "+
-			"CASE WHEN EXISTS (SELECT 1 FROM repo_commits rc WHERE rc.commit_sha = dc.commit_sha) THEN 1 ELSE 0 END as prev_collected"),
+			"CASE WHEN "+collected("dc.commit_sha")+" THEN 1 ELSE 0 END as collected"),
 		dal.From("cicd_deployment_commits dc"),
 		dal.Join("JOIN project_mapping pm ON (pm.table = 'cicd_scopes' AND pm.row_id = dc.cicd_scope_id)"),
 		dal.Where("pm.project_name = ? AND dc.result = ?", projectName, devops.RESULT_SUCCESS),
@@ -207,16 +215,16 @@ func loadCollectedBases(db dal.Dal, projectName string, pairs []*deploymentCommi
 	if err != nil {
 		return nil, err
 	}
-	byId := make(map[string]*deploymentCommitPair, len(deployments))
-	for _, deployment := range deployments {
-		byId[deployment.Id] = deployment
+	byId := make(map[string]*deployment, len(deployments))
+	for _, d := range deployments {
+		byId[d.Id] = d
 	}
 	for _, pair := range pairs {
 		if pair.PrevCommitSha == "" || pair.PrevCollected == 1 {
 			continue
 		}
 		for previous := byId[pair.PrevId]; previous != nil; previous = byId[previous.PrevId] {
-			if previous.PrevCollected == 1 {
+			if previous.Collected == 1 {
 				bases[pair.Id] = previous.CommitSha
 				break
 			}
