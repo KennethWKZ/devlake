@@ -30,6 +30,30 @@ concurrency:
   group: moneymatch-images-${{ github.sha }}
 
 jobs:
+  # A rebase can bring in new workflows of apache/devlake, and GitHub starts them switched on.
+  upstream-workflows:
+    name: disable upstream workflows
+    if: github.repository == 'MoneyMatchEng/devlake' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KEEP: moneymatch-images.yml test.yml test-e2e.yml
+    steps:
+      - name: Disable every workflow that is not in KEEP
+        run: |
+          active="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows" \
+            --jq '.workflows[] | select(.state == "active") | .path | select(startswith(".github/workflows/"))')"
+          for path in ${active}; do
+            file="${path##*/}"
+            if [[ " ${KEEP} " != *" ${file} "* ]]; then
+              gh api --method PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${file}/disable"
+              echo "Disabled \`${file}\`" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
   image:
     name: ${{ matrix.repository }}
     if: github.repository == 'MoneyMatchEng/devlake' && github.ref == 'refs/heads/main'
