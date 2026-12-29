@@ -104,7 +104,13 @@ func (s *WorkerScheduler) SubmitBlocking(task func() errors.Error) {
 	}
 	s.waitGroup.Add(1)
 	s.checkError(s.pool.Submit(func() {
-		defer s.waitGroup.Done()
+		// record a panic before Done, so WaitAsync never returns before the task's error is known
+		defer func() {
+			if p := recover(); p != nil {
+				s.checkError(p)
+			}
+			s.waitGroup.Done()
+		}()
 
 		id := atomic.AddInt32(&s.counter, 1)
 		s.logger.Debug("schedulerJob >>> %d started", id)
@@ -125,7 +131,9 @@ func (s *WorkerScheduler) SubmitBlocking(task func() errors.Error) {
 		case <-s.ticker.C:
 			if s.sharedPacer != nil {
 				if err := s.sharedPacer.Wait(s.waitCtx); err != nil {
-					s.checkError(s.ctx.Err())
+					if s.ctx.Err() != nil {
+						panic(s.ctx.Err())
+					}
 					return
 				}
 			}
@@ -181,7 +189,9 @@ func (s *WorkerScheduler) waitForPause() bool {
 		select {
 		case <-s.waitCtx.Done():
 			timer.Stop()
-			s.checkError(s.ctx.Err())
+			if s.ctx.Err() != nil {
+				panic(s.ctx.Err())
+			}
 			return false
 		case <-timer.C:
 		}

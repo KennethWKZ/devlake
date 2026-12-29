@@ -199,6 +199,17 @@ func TestDoAsyncRetryWaitStopsOnOtherFailure(t *testing.T) {
 	assert.Less(t, time.Since(started), 5*time.Second)
 }
 
+// A failing task's error is recorded before WaitAsync can return, so a failed collection never looks successful.
+func TestWaitAsyncAlwaysSeesTaskError(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		s, err := NewWorkerScheduler(context.Background(), 4, time.Microsecond, logruslog.Global)
+		require.Nil(t, err)
+		s.SubmitBlocking(func() errors.Error { return errors.Default.New("boom") })
+		require.NotNil(t, s.WaitAsync(), "run %d lost the task's error", i)
+		s.Release()
+	}
+}
+
 // limitedServer refuses the first request to /limited with the given Retry-After and records when each path is hit.
 func limitedServer(t *testing.T, retryAfter string) (string, func(path string) []time.Time) {
 	var mu sync.Mutex
