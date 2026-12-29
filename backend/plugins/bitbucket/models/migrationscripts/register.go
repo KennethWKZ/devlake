@@ -48,5 +48,6 @@ func All() []plugin.MigrationScript {
 		new(addBotNamePattern),
 		new(addPrFileTable),
 		new(addRepoAndResultToDeployments),
+		new(endStoredDiffstats),
 	}
 }
