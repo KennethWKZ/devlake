@@ -44,7 +44,15 @@ func (prFile20261222) TableName() string {
 type addPrFileTable struct{}
 
 func (*addPrFileTable) Up(basicRes context.BasicRes) errors.Error {
-	return basicRes.GetDal().AutoMigrate(&prFile20261222{})
+	db := basicRes.GetDal()
+	if err := db.AutoMigrate(&prFile20261222{}); err != nil {
+		return err
+	}
+	if db.Dialect() != "mysql" {
+		return nil
+	}
+	// MySQL's default collation ignores case, so README.md and readme.md of one PR would share a primary key
+	return db.Exec("ALTER TABLE _tool_bitbucket_pull_request_files MODIFY file_path varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL")
 }
 
 func (*addPrFileTable) Version() uint64 {
